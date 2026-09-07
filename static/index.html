@@ -204,6 +204,9 @@ hr.info-div{border:none;border-top:1px solid var(--border)}
 .secret-input.revealed{-webkit-text-security:none}
 .secret-eye{position:absolute;right:4px;background:none;border:none;color:var(--dim);cursor:pointer;font-size:12px;padding:4px 6px;line-height:1;border-radius:4px}
 .secret-eye:hover{color:var(--accent);background:var(--s2)}
+/* Stands in for a secret the current user is not allowed to read — same footprint as
+   the input it replaces, so the config row does not reflow between roles. */
+.secret-locked{background:var(--s2);border:1px dashed var(--border);border-radius:6px;color:var(--dim);padding:7px 10px;font-size:12.5px;line-height:1.3}
 .paper-card.is-sub{margin-left:14px;border-left:2px solid var(--border)}
 /* Split papers highlight in two tiers: the entry you have open takes the normal
    active treatment, while the paper it belongs to and its sibling studies get a
@@ -1349,10 +1352,11 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
           </div>
           <div class="form-group" style="flex:2">
             <label>API Key <i class="tip-icon" data-tip-key="api-key">ⓘ</i></label>
-            <div class="secret-wrap">
+            <div class="secret-wrap" id="cfg-apikey-wrap">
               <input id="cfg-apikey" type="text" class="secret-input" placeholder="sk-…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-form-type="other">
               <button type="button" class="secret-eye" onclick="toggleSecret('cfg-apikey')" title="Show / hide">👁</button>
             </div>
+            <div class="secret-locked" id="cfg-apikey-locked" style="display:none"></div>
           </div>
         </div>
         <div class="form-row">
@@ -1809,6 +1813,7 @@ function populateProjectView(p) {
   prov.value = p.provider || 'deepseek';
   document.getElementById('cfg-model').value = p.model || '';
   secretSet('cfg-apikey', p.api_key || '');
+  applyApiKeyVisibility(p);
   document.getElementById('cfg-temp').value = p.temperature ?? 0.2;
   document.getElementById('cfg-temp-v').textContent = p.temperature ?? 0.2;
   document.getElementById('cfg-topp').value = p.top_p ?? 0.95;
@@ -1930,7 +1935,6 @@ async function saveConfig() {
   const body = {
     provider: document.getElementById('cfg-provider').value,
     model: document.getElementById('cfg-model').value.trim(),
-    api_key: secretGet('cfg-apikey'),
     temperature: parseFloat(document.getElementById('cfg-temp').value),
     top_p: parseFloat(document.getElementById('cfg-topp').value),
     max_output_tokens: parseInt(document.getElementById('cfg-maxtok').value),
@@ -1942,6 +1946,9 @@ async function saveConfig() {
     raw_api_template: rawTemplate,
     reasoning_effort: document.getElementById('cfg-reasoning')?.value || '',
   };
+  // Only send the key if this user is allowed to see it — otherwise the blanked field
+  // would be saved over the owner's key. The server drops it either way.
+  if (canSeeApiKey()) body.api_key = secretGet('cfg-apikey');
   await fetch(`${API}/projects/${currentProjId}/config`, {
     method:'PATCH', headers:{'Content-Type':'application/json'},
     body: JSON.stringify(body)
@@ -4595,6 +4602,31 @@ function applyProjectRole(role) {
   // role: 'owner' | 'admin' | 'member' | null (no project open)
   document.body.classList.remove('proj-owner', 'proj-admin', 'proj-member', 'proj-none');
   document.body.classList.add(role ? 'proj-' + role : 'proj-none');
+}
+
+// The API key belongs to whoever owns the review. A Review Administrator still
+// configures the model and everything around it, but the key itself is withheld —
+// mirrors the same rule enforced server-side, which is what actually protects it.
+function canSeeApiKey() {
+  if (AUTH_MODE !== 'login') return true;      // single-user mode: no one to hide it from
+  if (currentRole === 'admin') return true;    // site admin
+  return (currentProj && currentProj.project_role) === 'owner';
+}
+
+function applyApiKeyVisibility(p) {
+  const wrap   = document.getElementById('cfg-apikey-wrap');
+  const locked = document.getElementById('cfg-apikey-locked');
+  if (!wrap || !locked) return;
+  if (canSeeApiKey()) {
+    wrap.style.display = '';
+    locked.style.display = 'none';
+    return;
+  }
+  wrap.style.display = 'none';
+  locked.style.display = '';
+  locked.textContent = p && p.api_key_set
+    ? '🔒 Set by the review owner — hidden from other roles.'
+    : '🔒 Not set yet. Only a review owner can add the key.';
 }
 
 let SIGNUP_MODE = 'closed';

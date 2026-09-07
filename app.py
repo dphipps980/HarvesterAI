@@ -356,6 +356,26 @@ def change_password(body: ChangePasswordRequest, request: Request):
 # Projects
 # ══════════════════════════════════════════════════════════════════════════════
 
+# The AI key is the review owner's own billable credential. A Review Administrator
+# configures everything else about the review, but never gets to read the key back —
+# not from the project, not from a config save, and not out of a backup file.
+def _can_see_api_key(request: Request) -> bool:
+    if AUTH_MODE != "login":
+        return True
+    if getattr(request.state, "global_role", G_USER) == G_ADMIN:
+        return True
+    return getattr(request.state, "project_role", None) == P_OWNER
+
+def _mask_api_key(p: dict, request: Request) -> dict:
+    """Always say whether a key is set; hand back the key itself only to owners."""
+    if not p:
+        return p
+    p["api_key_set"] = bool(p.get("api_key"))
+    if not _can_see_api_key(request):
+        p["api_key"] = ""
+    return p
+
+
 class ProjectCreate(BaseModel):
     name: str
     description: str = ""
@@ -383,13 +403,7 @@ def create_project(body: ProjectCreate, request: Request):
 def get_project(proj_id: str, request: Request):
     p = project_get(proj_id)
     if not p: raise HTTPException(404, "Project not found")
-    if AUTH_MODE == "login":
-        global_role = getattr(request.state, "global_role", G_USER)
-        project_role = getattr(request.state, "project_role", None)
-        # Team members can view project metadata, but should not receive the shared API key.
-        if global_role != G_ADMIN and project_role == P_MEMBER:
-            p["api_key"] = ""
-    return p
+    return _mask_api_key(p, request)
 
 @app.delete("/api/projects/{proj_id}")
 def delete_project(proj_id: str):
@@ -414,11 +428,15 @@ class ConfigUpdate(BaseModel):
     reasoning_effort: Optional[str] = None
 
 @app.patch("/api/projects/{proj_id}/config")
-def update_config(proj_id: str, body: ConfigUpdate):
+def update_config(proj_id: str, body: ConfigUpdate, request: Request):
     if not project_get(proj_id): raise HTTPException(404)
     fields = {k: v for k, v in body.dict().items() if v is not None}
+    # A non-owner never saw the real key, so whatever their form submits for it is a
+    # blank or a stale placeholder — dropping it keeps their save from wiping the key.
+    if not _can_see_api_key(request):
+        fields.pop("api_key", None)
     project_update(proj_id, fields)
-    return project_get(proj_id)
+    return _mask_api_key(project_get(proj_id), request)
 
 
 # ── File uploads ──────────────────────────────────────────────────────────────
@@ -1749,10 +1767,14 @@ def export_project(proj_id: str,
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.get("/api/projects/{proj_id}/backup")
-def backup_project(proj_id: str):
+def backup_project(proj_id: str, request: Request):
     """Download a full project backup as a JSON file."""
     if not project_get(proj_id): raise HTTPException(404)
     data = project_backup(proj_id)
+    # The backup carries the whole projects row, key included. Anyone who cannot read
+    # the key in the app should not be able to lift it out of a downloaded file either.
+    if not _can_see_api_key(request):
+        data["project"]["api_key"] = ""
     proj_name = data["project"]["name"].replace(" ", "_")[:30]
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"HarvesterAI_Backup_{proj_name}_{ts}.json"
