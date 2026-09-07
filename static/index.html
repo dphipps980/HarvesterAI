@@ -814,6 +814,7 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
         <div style="background:var(--s2);border:1px solid var(--border);border-radius:10px;padding:18px 20px">
           <div style="font-size:12px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;margin-bottom:14px">Configuration</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-ghost btn-sm proj-admin-only" onclick="showRenameProject()">✏ Rename</button>
             <button class="btn btn-ghost btn-sm proj-admin-only" onclick="showProjectMembers()">👥 Members</button>
             <button class="btn btn-ghost btn-sm proj-admin-only" onclick="showSettings()">⚙ Settings</button>
           </div>
@@ -1081,6 +1082,28 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
         </div>
         <button class="btn btn-primary" style="width:100%" onclick="addProjectMember()">Add Member</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- Rename review modal -->
+<div class="modal-overlay hidden" id="rename-proj-modal" onclick="if(event.target===this)closeRenameProject()">
+  <div class="modal" style="max-width:420px">
+    <div class="modal-hdr">
+      <div class="modal-hdr-title">✏ Rename Review</div>
+      <button class="btn btn-ghost btn-sm" onclick="closeRenameProject()">✕ Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group" style="margin-bottom:12px">
+        <label>Name</label>
+        <input type="text" id="rp-name" placeholder="e.g. Parent-child PA interventions" onkeydown="if(event.key==='Enter')saveProjectRename()">
+      </div>
+      <div class="form-group" style="margin-bottom:14px">
+        <label>Description</label>
+        <textarea id="rp-desc" rows="2" placeholder="Optional"></textarea>
+      </div>
+      <div id="rp-error" style="display:none;font-size:12px;color:var(--red);margin-bottom:10px"></div>
+      <button class="btn btn-primary" style="width:100%" id="rp-save-btn" onclick="saveProjectRename()">Save</button>
     </div>
   </div>
 </div>
@@ -1839,6 +1862,56 @@ function setFileLabel(dzId, labelId, filename) {
   } else {
     lbl.textContent = 'Not uploaded';
     dz.classList.remove('has-file');
+  }
+}
+
+function showRenameProject() {
+  if (!currentProj) return;
+  document.getElementById('rp-name').value = currentProj.name || '';
+  document.getElementById('rp-desc').value = currentProj.description || '';
+  document.getElementById('rp-error').style.display = 'none';
+  document.getElementById('rename-proj-modal').classList.remove('hidden');
+  document.getElementById('rp-name').focus();
+}
+
+function closeRenameProject() {
+  document.getElementById('rename-proj-modal').classList.add('hidden');
+}
+
+async function saveProjectRename() {
+  const name = document.getElementById('rp-name').value.trim();
+  const desc = document.getElementById('rp-desc').value.trim();
+  const err  = document.getElementById('rp-error');
+  const btn  = document.getElementById('rp-save-btn');
+  if (!name) {
+    err.textContent = 'Enter a name.';
+    err.style.display = '';
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const r = await fetch(`${API}/projects/${currentProjId}`, {
+      method: 'PATCH', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name, description: desc})
+    });
+    if (!r.ok) { const e = await r.json(); throw new Error(e.detail || 'Rename failed'); }
+    const updated = await r.json();
+    // Keep the role the list handed us — the project payload does not carry it.
+    updated.project_role = currentProj && currentProj.project_role;
+    currentProj = updated;
+    // Header and sidebar both show the name, so refresh both rather than re-opening
+    // the project, which would throw away whichever tab the user was working in.
+    document.getElementById('proj-title').textContent = updated.name;
+    document.getElementById('proj-sub').textContent = updated.description || 'No description';
+    const listed = projects.find(p => p.id === currentProjId);
+    if (listed) { listed.name = updated.name; listed.description = updated.description; }
+    updateSidebar();
+    closeRenameProject();
+  } catch(e) {
+    err.textContent = e.message;
+    err.style.display = '';
+  } finally {
+    btn.disabled = false;
   }
 }
 

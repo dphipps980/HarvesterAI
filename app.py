@@ -405,6 +405,27 @@ def get_project(proj_id: str, request: Request):
     if not p: raise HTTPException(404, "Project not found")
     return _mask_api_key(p, request)
 
+class ProjectRename(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+
+@app.patch("/api/projects/{proj_id}")
+def rename_project(proj_id: str, body: ProjectRename, request: Request):
+    """Rename a review, and/or reword its description."""
+    if not project_get(proj_id): raise HTTPException(404, "Project not found")
+    fields = {}
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(400, "Name required")
+        fields["name"] = name
+    if body.description is not None:
+        fields["description"] = body.description.strip()
+    if not fields:
+        raise HTTPException(400, "Nothing to update")
+    project_update(proj_id, fields)
+    return _mask_api_key(project_get(proj_id), request)
+
 @app.delete("/api/projects/{proj_id}")
 def delete_project(proj_id: str):
     if not project_get(proj_id): raise HTTPException(404)
@@ -1775,7 +1796,9 @@ def backup_project(proj_id: str, request: Request):
     # the key in the app should not be able to lift it out of a downloaded file either.
     if not _can_see_api_key(request):
         data["project"]["api_key"] = ""
-    proj_name = data["project"]["name"].replace(" ", "_")[:30]
+    # The name goes straight into a response header, and it is now editable after the
+    # fact — so keep it to characters that cannot break out of the filename.
+    proj_name = _re.sub(r"[^A-Za-z0-9._-]", "_", data["project"]["name"])[:30] or "Review"
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"HarvesterAI_Backup_{proj_name}_{ts}.json"
     content = json.dumps(data, ensure_ascii=False, indent=2).encode()
