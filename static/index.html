@@ -3580,8 +3580,78 @@ function removeGroup(fi, idx) {
   groups.splice(idx,1);
   groups = groups.map((g,i)=>({...g,id:i}));
   hfHumanAnswers[fi] = JSON.stringify(groups);
+  const moved = _reindexGroupKeyed(idx);
   renderFormPane();
   saveFieldNow(fi);
+  moved.forEach(([gfi, ans]) => saveAnswerNow(gfi, ans));
+}
+
+// Answers in the per-outcome (xPO*/xSO*) and per-group (BG_, means tables) blocks are
+// objects keyed by the item's position id. Removing an item renumbers those positions,
+// so the keyed answers have to move with them — otherwise every item below the removed
+// one silently inherits its neighbour's data.
+function _outcomeBlockTag(qt) {
+  const m = /^x(P|S)O(\d*)_/.exec(qt||'') || /^(P|S)OutcomeSpecifier(\d*)$/.exec(qt||'');
+  return m ? `${m[1]}O${m[2]}` : '';
+}
+function _xFieldsForSpec(specFi) {
+  const spec = (hfFields||[]).find(f=>f.field_index==specFi);
+  const tag = spec ? _outcomeBlockTag(spec.qtype) : '';
+  if(!tag) return [];
+  return (hfFields||[]).filter(f=>/^x(P|S)O\d*_/.test(f.qtype||'') && _outcomeBlockTag(f.qtype)===tag);
+}
+// Drop the removed id and shift everything above it down one. Returns null when the
+// answer was untouched, so callers can skip the save.
+function _reindexById(raw, removedIdx) {
+  let obj; try { obj = raw ? JSON.parse(raw) : null; } catch { return null; }
+  if(!obj || typeof obj!=='object' || Array.isArray(obj)) return null;
+  const out = {}; let touched = false;
+  Object.keys(obj).forEach(k=>{
+    const n = parseInt(k,10);
+    if(!Number.isInteger(n) || String(n)!==String(k)) { out[k]=obj[k]; return; }  // keep non-index keys
+    if(n===removedIdx) { touched = true; return; }
+    if(n>removedIdx) { out[n-1]=obj[k]; touched = true; } else out[n]=obj[k];
+  });
+  return touched ? JSON.stringify(out) : null;
+}
+// Means tables key their rows by group id inside `data` — one level down for a plain
+// GMeansTable, two for the per-outcome ones.
+function _reindexMeansGroups(raw, removedIdx, perOutcome) {
+  let obj; try { obj = raw ? JSON.parse(raw) : null; } catch { return null; }
+  if(!obj || typeof obj!=='object' || Array.isArray(obj)) return null;
+  let touched = false;
+  const fixOne = blk => {
+    if(!blk || typeof blk!=='object' || !blk.data || typeof blk.data!=='object') return;
+    const next = _reindexById(JSON.stringify(blk.data), removedIdx);
+    if(next===null) return;
+    blk.data = JSON.parse(next); touched = true;
+  };
+  if(perOutcome) Object.keys(obj).forEach(k=>fixOne(obj[k])); else fixOne(obj);
+  return touched ? JSON.stringify(obj) : null;
+}
+function _reindexOutcomeBlock(specFi, removedIdx) {
+  const moved = [];
+  _xFieldsForSpec(specFi).forEach(f=>{
+    const next = _reindexById(hfHumanAnswers[f.field_index], removedIdx);
+    if(next===null) return;
+    hfHumanAnswers[f.field_index] = next;
+    moved.push([f.field_index, next]);
+  });
+  return moved;
+}
+function _reindexGroupKeyed(removedIdx) {
+  const moved = [];
+  (hfFields||[]).forEach(f=>{
+    const qt = f.qtype||'';
+    let next = null;
+    if(/^BG_/.test(qt)) next = _reindexById(hfHumanAnswers[f.field_index], removedIdx);
+    else if(qt==='GMeansTable') next = _reindexMeansGroups(hfHumanAnswers[f.field_index], removedIdx, false);
+    else if(/^x(P|S)O\d*_GMeansTable$/.test(qt)) next = _reindexMeansGroups(hfHumanAnswers[f.field_index], removedIdx, true);
+    if(next===null) return;
+    hfHumanAnswers[f.field_index] = next;
+    moved.push([f.field_index, next]);
+  });
+  return moved;
 }
 
 // ── POutcomeSpecifier / SOutcomeSpecifier ──
@@ -3647,7 +3717,9 @@ function _outcomeRemove(fi, idx, getVal) {
   outcomes.splice(idx,1);
   outcomes = outcomes.map((o,i)=>({...o,id:i}));
   hfHumanAnswers[fi] = JSON.stringify(outcomes);
+  const moved = _reindexOutcomeBlock(fi, idx);
   renderFormPane(); saveFieldNow(fi);
+  moved.forEach(([xfi, ans]) => saveAnswerNow(xfi, ans));
 }
 function addPOutcome(fi)       { _outcomeAdd(fi, getPOSpecValue); }
 function removePOutcome(fi,idx){ _outcomeRemove(fi, idx, getPOSpecValue); }
@@ -3966,10 +4038,20 @@ async function parseSaveError(res) {
 }
 const _saveSeq = {};
 function saveFieldNow(fi, pdf, runId, fields) {
-  pdf = pdf || hfCurrentPdf; runId = runId || hfRunId; fields = fields || hfFields;
-  if(!pdf||!runId) return;
   const answer = getFieldValue(fi);
   if(answer===undefined) return;
+  _postAnswer(fi, answer, pdf, runId, fields);
+}
+// Save a value we already hold instead of reading it back off the form. Needed when a
+// field is rewritten while it is off screen — getFieldValue returns undefined for a
+// field that is not rendered, so the change would never reach the server.
+function saveAnswerNow(fi, answer, pdf, runId, fields) {
+  if(answer===undefined || answer===null) return;
+  _postAnswer(fi, answer, pdf, runId, fields);
+}
+function _postAnswer(fi, answer, pdf, runId, fields) {
+  pdf = pdf || hfCurrentPdf; runId = runId || hfRunId; fields = fields || hfFields;
+  if(!pdf||!runId) return;
   const field = (fields||[]).find(f=>f.field_index==fi)||{};
   hfHumanAnswers[fi] = answer;
   _saveSeq[fi] = (_saveSeq[fi] || 0) + 1;
