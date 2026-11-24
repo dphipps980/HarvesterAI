@@ -281,6 +281,24 @@ def init_db():
         """)
         conn.commit()
 
+    # Migration: the model's reasoning text per paper, so a run that thought
+    # itself out of its output budget can be read afterwards.
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS run_reasoning (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                pdf_filename  TEXT NOT NULL,
+                answered      INTEGER DEFAULT 0,
+                finish_reason TEXT DEFAULT '',
+                usage_json    TEXT DEFAULT '{}',
+                reasoning     TEXT DEFAULT '',
+                created_at    TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reasoning_run ON run_reasoning(run_id, pdf_filename)")
+        conn.commit()
+
 
 DEFAULT_SYSTEM_CONTEXT = (
     "You are an expert assistant helping extract data for a systematic review. "
@@ -411,6 +429,16 @@ def run_finish(run_id, status, failed_count=0):
                      (status, failed_count, datetime.utcnow().isoformat(), run_id))
         conn.commit()
 
+def run_name_taken(project_id, name):
+    """True if another run in this project already has this name (case and
+    surrounding spaces ignored)."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM runs WHERE project_id=? AND LOWER(TRIM(name))=LOWER(TRIM(?)) LIMIT 1",
+            (project_id, name or "")
+        ).fetchone()
+        return row is not None
+
 def run_get(run_id):
     with get_db() as conn:
         row = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -430,6 +458,37 @@ def run_delete(run_id):
     with get_db() as conn:
         conn.execute("DELETE FROM runs WHERE id=?", (run_id,))
         conn.commit()
+
+
+# ── Model reasoning ───────────────────────────────────────────────────────────
+
+def run_reasoning_save(run_id, pdf_filename, reasoning, answered, finish_reason="", usage_json="{}"):
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO run_reasoning (run_id, pdf_filename, answered, finish_reason, usage_json, reasoning, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (run_id, pdf_filename, 1 if answered else 0, finish_reason or "", usage_json or "{}",
+             reasoning or "", datetime.utcnow().isoformat())
+        )
+        conn.commit()
+
+def run_reasoning_list(run_id):
+    """Saved reasoning for a run, without the text itself."""
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, pdf_filename, answered, finish_reason, usage_json, LENGTH(reasoning) AS chars, created_at "
+            "FROM run_reasoning WHERE run_id=? ORDER BY id", (run_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+def run_reasoning_get(run_id, pdf_filename):
+    """Most recent saved reasoning for one paper in one run, or None."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM run_reasoning WHERE run_id=? AND pdf_filename=? ORDER BY id DESC LIMIT 1",
+            (run_id, pdf_filename)
+        ).fetchone()
+        return dict(row) if row else None
 
 
 # ── AI Results ────────────────────────────────────────────────────────────────

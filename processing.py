@@ -17,7 +17,7 @@ import pandas as pd
 
 from database import (
     run_append_log, run_update_progress, run_finish,
-    ai_results_insert_batch
+    ai_results_insert_batch, run_reasoning_save
 )
 
 
@@ -443,6 +443,43 @@ def _usage_summary(data):
     return " ".join(parts)
 
 
+def _reasoning_text(data):
+    """The model's reasoning text from a chat completion, or "".
+
+    OpenRouter puts it in message.reasoning, DeepSeek/Kimi in reasoning_content;
+    some models only fill reasoning_details (a list of text/summary parts).
+    """
+    choice = ((data or {}).get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    for key in ("reasoning", "reasoning_content"):
+        val = msg.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    parts = []
+    for d in msg.get("reasoning_details") or []:
+        if isinstance(d, dict):
+            t = d.get("text") or d.get("summary")
+            if isinstance(t, str) and t.strip():
+                parts.append(t)
+    return "\n\n".join(parts)
+
+
+def _save_reasoning(ctx, filename, data, answered):
+    """Keep the reasoning text so it can be read after the run; log a line the
+    UI turns into a link. Never lets a storage problem fail the paper."""
+    reasoning = _reasoning_text(data)
+    if not reasoning:
+        return
+    choice = ((data or {}).get("choices") or [{}])[0]
+    try:
+        run_reasoning_save(ctx.run_id, filename, reasoning, answered,
+                           finish_reason=choice.get("finish_reason") or "",
+                           usage_json=json.dumps((data or {}).get("usage") or {}))
+        ctx.log(f"  Reasoning: {filename} — {len(reasoning):,} chars saved")
+    except Exception as e:
+        ctx.log(f"  WARNING could not save reasoning for {filename}: {e}")
+
+
 def _completion_text(data, max_output_tokens=None):
     """(answer_text, why_empty) from a chat completion.
 
@@ -461,7 +498,7 @@ def _completion_text(data, max_output_tokens=None):
     finish = choice.get("finish_reason") or "unknown"
     usage = (data or {}).get("usage") or {}
     out_tokens = usage.get("completion_tokens")
-    reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
+    reasoning = _reasoning_text(data)
     why = f"the model returned no answer text (finish_reason={finish}"
     if out_tokens is not None:
         why += f", {out_tokens} output tokens"
@@ -505,6 +542,7 @@ def process_batch(batch_id, pdf_batch, questions, question_context, question_nam
             answer_text, why_empty = _completion_text(resp, max_output_tokens)
             if not answer_text:
                 ctx.log(f"  ERROR {filename}: {why_empty}")
+                _save_reasoning(ctx, filename, resp, answered=False)
                 with ctx.lock:
                     ctx.failed.append(f"{filename} (no answer text)")
                     ctx.completed += 1
@@ -536,6 +574,7 @@ def process_batch(batch_id, pdf_batch, questions, question_context, question_nam
                 ctx.progress(ctx.completed, ctx.total)
             usage = _usage_summary(resp)
             ctx.log(f"  Done: {filename}" + (f" — {usage}" if usage else ""))
+            _save_reasoning(ctx, filename, resp, answered=True)
 
         except Exception as e:
             if "stopped by user" not in str(e):

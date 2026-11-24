@@ -33,6 +33,7 @@ from database import (
     project_members_list, get_project_role, project_list_for_user,
     run_create, run_get, run_list, run_delete, run_finish, run_update_ai_ref, run_append_log,
     run_update_settings, human_answers_for_run,
+    run_reasoning_list, run_reasoning_get, run_name_taken,
     ai_results_for_pdf, ai_results_for_pdf_by_bib, ai_results_for_export,
     human_result_save, human_results_for_pdf, human_results_progress,
     human_paper_statuses, human_paper_statuses_by_coder, get_paper_status, human_results_for_export,
@@ -656,6 +657,15 @@ class AIRunCreate(BaseModel):
     test_mode: bool = False
     sample_size: int = 5
 
+def _unique_run_name(proj_id: str, name: str) -> str:
+    """The trimmed run name, or 400 if it is empty or already used in this project."""
+    name = (name or "").strip()
+    if not name:
+        raise HTTPException(400, "Give the run a name")
+    if run_name_taken(proj_id, name):
+        raise HTTPException(409, f'A run named "{name}" already exists in this project — pick another name')
+    return name
+
 @app.get("/api/projects/{proj_id}/runs")
 def list_runs(proj_id: str):
     return run_list(proj_id)
@@ -664,6 +674,7 @@ def list_runs(proj_id: str):
 def create_ai_run(proj_id: str, body: AIRunCreate):
     proj = project_get(proj_id)
     if not proj: raise HTTPException(404)
+    run_name = _unique_run_name(proj_id, body.name)
 
     if not proj.get("questions_json") or proj["questions_json"] == "[]":
         raise HTTPException(400, "Upload a questions file first")
@@ -678,7 +689,7 @@ def create_ai_run(proj_id: str, body: AIRunCreate):
         raise HTTPException(400, "Select at least one PDF")
 
     run_id = str(uuid.uuid4())
-    run_create(run_id, proj_id, body.name, "ai", len(pdfs))
+    run_create(run_id, proj_id, run_name, "ai", len(pdfs))
 
     config = {
         "api_key": proj["api_key"],
@@ -718,6 +729,18 @@ def get_run(run_id: str):
     run = run_get(run_id)
     if not run: raise HTTPException(404, "Run not found")
     return run
+
+@app.get("/api/runs/{run_id}/reasoning")
+def list_run_reasoning(run_id: str):
+    if not run_get(run_id): raise HTTPException(404, "Run not found")
+    return run_reasoning_list(run_id)
+
+@app.get("/api/runs/{run_id}/reasoning/{pdf_filename:path}")
+def get_run_reasoning(run_id: str, pdf_filename: str):
+    if not run_get(run_id): raise HTTPException(404, "Run not found")
+    row = run_reasoning_get(run_id, pdf_filename)
+    if not row: raise HTTPException(404, "No reasoning saved for this paper")
+    return row
 
 @app.post("/api/runs/{run_id}/cancel")
 def cancel_run(run_id: str):
@@ -872,6 +895,7 @@ class HumanRunCreate(BaseModel):
 def create_human_run(proj_id: str, body: HumanRunCreate):
     proj = project_get(proj_id)
     if not proj: raise HTTPException(404)
+    run_name = _unique_run_name(proj_id, body.name)
     if not proj.get("extractor_json") or proj["extractor_json"] == "[]":
         raise HTTPException(400, "Upload an extractor form file first")
 
@@ -918,7 +942,7 @@ def create_human_run(proj_id: str, body: HumanRunCreate):
     else:
         settings = {"show_ai": 1 if body.show_ai else 0, "show_original": 0}
 
-    run_create(run_id, proj_id, body.name, "human", total, ai_run_ref=body.ai_run_ref)
+    run_create(run_id, proj_id, run_name, "human", total, ai_run_ref=body.ai_run_ref)
     run_update_settings(run_id, settings)
     return {"run_id": run_id, "pdf_count": total}
 
@@ -1298,8 +1322,33 @@ def _insert_unique(df: "pd.DataFrame", pos: int, name, vals) -> str:
     return final
 
 
+# Group roles as stored by the coding form → the short code used in exports.
+# "main_*" and plain "control" are older values; they keep exporting as before.
+GROUP_ROLE_CODES = {
+    "intervention": "IG", "main_intervention": "IG",
+    "intervention_alt": "IG_ALT", "intervention_partial": "IG_PART",
+    "intervention_enhanced": "IG_PLUS",
+    "control_active": "CG_ACT", "control_tau": "CG_TAU", "control_none": "CG_NT",
+    "control": "CG", "main_control": "CG",
+    "subgroup": "SUB", "comparison": "COMP", "other": "OTH",
+}
+
+
+def _role_rank(role: str) -> int:
+    """Export order: main intervention, other interventions, controls, the rest."""
+    code = GROUP_ROLE_CODES.get(role or "", "")
+    if code == "IG": return 0
+    if code.startswith("IG"): return 1
+    if code.startswith("CG"): return 2
+    return 3
+
+
 def _explode_group_cols(df: "pd.DataFrame") -> "pd.DataFrame":
-    """Expand GroupSpecifier and GMeansTable JSON columns into per-group flat columns."""
+    """Expand GroupSpecifier and GMeansTable JSON columns into per-group flat columns.
+
+    IG_*/CG_* hold the main intervention and the first control of any type, so
+    existing analysis scripts keep working; G1_*, G2_*… hold every group.
+    """
     def _try_json(v):
         if not isinstance(v, str) or not v.strip(): return None
         try: return json.loads(v)
@@ -1316,11 +1365,11 @@ def _explode_group_cols(df: "pd.DataFrame") -> "pd.DataFrame":
     gs_col = None
     gmt_cols = []
     for col in df.columns:
-        non_null = df[col].dropna()
-        if non_null.empty: continue
-        sample = non_null.iloc[0]
-        if _is_groupspec(sample): gs_col = col
-        elif _is_gmeans(sample): gmt_cols.append(col)
+        # Look past papers with no groups yet ("[]") — the first value alone can hide the column
+        vals = [v for v in df[col].dropna() if isinstance(v, str) and v.strip() not in ("", "[]", "{}")]
+        if not vals: continue
+        if gs_col is None and any(_is_groupspec(v) for v in vals[:50]): gs_col = col
+        elif any(_is_gmeans(v) for v in vals[:50]): gmt_cols.append(col)
 
     if gs_col is None:
         return df
@@ -1330,22 +1379,40 @@ def _explode_group_cols(df: "pd.DataFrame") -> "pd.DataFrame":
         if isinstance(p, list): return {str(g.get("id","")): g for g in p if isinstance(g, dict)}
         return {}
 
-    def main_g(grps, role):
-        return next((g for g in grps.values() if g.get("role") == role), None)
+    def main_g(grps, prefix):
+        """First main intervention ("IG") or first control of any type ("CG")."""
+        for g in grps.values():
+            code = GROUP_ROLE_CODES.get(g.get("role") or "", "")
+            if (code == "IG") if prefix == "IG" else code.startswith("CG"):
+                return g
+        return None
 
     gs_raw = df[gs_col].to_dict()
     gmt_raw = {c: df[c].to_dict() for c in gmt_cols}
     paper_groups = {idx: parse_groups(gs_raw.get(idx,"")) for idx in df.index}
+    # Every group, numbered per paper in export order (stable within a rank)
+    ordered = {idx: sorted(paper_groups[idx].values(), key=lambda g: _role_rank(g.get("role")))
+               for idx in df.index}
+    n_groups = max((len(v) for v in ordered.values()), default=0)
 
-    # Explode GroupSpecifier → IG_Name, IG_N, CG_Name, CG_N
+    # Explode GroupSpecifier → IG_Name, IG_N, CG_Name, CG_N, then G1_Name, G1_Role, G1_N…
     gs_pos = df.columns.get_loc(gs_col)
     df = df.drop(columns=[gs_col])
-    for i, (col_name, role, field) in enumerate([
-        ("IG_Name","intervention","name"), ("IG_N","intervention","n"),
-        ("CG_Name","control","name"),      ("CG_N","control","n"),
-    ]):
-        vals = [main_g(paper_groups.get(idx,{}), role) for idx in df.index]
-        _insert_unique(df, gs_pos + i, col_name, [g.get(field,"") if g else "" for g in vals])
+    cols = [(name, (lambda idx, pre=pre, f=f: (main_g(paper_groups.get(idx, {}), pre) or {}).get(f, "")))
+            for name, pre, f in (("IG_Name","IG","name"), ("IG_N","IG","n"),
+                                 ("CG_Name","CG","name"), ("CG_N","CG","n"))]
+    for k in range(n_groups):
+        def nth(idx, k=k):
+            gs = ordered.get(idx, [])
+            return gs[k] if k < len(gs) else None
+        cols += [
+            (f"G{k+1}_Name", lambda idx, nth=nth: (nth(idx) or {}).get("name", "")),
+            (f"G{k+1}_Role", lambda idx, nth=nth: GROUP_ROLE_CODES.get((nth(idx) or {}).get("role") or "",
+                                                                      (nth(idx) or {}).get("role") or "")),
+            (f"G{k+1}_N",    lambda idx, nth=nth: (nth(idx) or {}).get("n", "")),
+        ]
+    for i, (col_name, get) in enumerate(cols):
+        _insert_unique(df, gs_pos + i, col_name, [get(idx) for idx in df.index])
 
     # Explode GMeansTable columns
     for gmt_col in gmt_cols:
@@ -1361,17 +1428,23 @@ def _explode_group_cols(df: "pd.DataFrame") -> "pd.DataFrame":
         gmt_pos = df.columns.get_loc(gmt_col)
         df = df.drop(columns=[gmt_col])
 
+        # (column, which group: "IG" / "CG" / k-th in export order, timepoint, stat)
         new_cols = []
-        for prefix, role in [("IG","intervention"), ("CG","control")]:
+        for who in ["IG", "CG"] + list(range(n_groups)):
+            label = who if isinstance(who, str) else f"G{who+1}"
             for tp in all_tps:
-                new_cols.append((f"{prefix}_M__{tp}_{gmt_col}",  role, tp, "M"))
-                new_cols.append((f"{prefix}_SD__{tp}_{gmt_col}", role, tp, "SD"))
+                new_cols.append((f"{label}_M__{tp}_{gmt_col}",  who, tp, "M"))
+                new_cols.append((f"{label}_SD__{tp}_{gmt_col}", who, tp, "SD"))
 
-        for insert_i, (col_name, role, tp, stat) in enumerate(new_cols):
+        for insert_i, (col_name, who, tp, stat) in enumerate(new_cols):
             vals = []
             for idx in df.index:
-                g = main_g(paper_groups.get(idx,{}), role)
-                gid = str(g["id"]) if g else None
+                if isinstance(who, str):
+                    g = main_g(paper_groups.get(idx,{}), who)
+                else:
+                    gs = ordered.get(idx, [])
+                    g = gs[who] if who < len(gs) else None
+                gid = str(g["id"]) if g and "id" in g else None
                 p = _try_json(orig.get(idx,""))
                 cell = ""
                 if gid and isinstance(p, dict):

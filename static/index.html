@@ -154,6 +154,10 @@ body{font-family:var(--sans);background:var(--bg);color:var(--text);height:100vh
 .drop-zone .dz-icon{font-size:22px;margin-bottom:4px}
 .drop-zone .dz-label{font-size:12px;font-weight:500}
 .drop-zone .dz-sub{font-size:11px;margin-top:3px}
+.files-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));align-items:stretch}
+.files-row .form-group{min-width:0}
+.files-row .drop-zone{flex:1;display:flex;flex-direction:column;justify-content:center}
+.files-row .dz-sub{overflow-wrap:anywhere}
 
 /* ── Progress bar ── */
 .prog-wrap{height:4px;background:var(--s3);border-radius:2px;overflow:hidden;margin-top:6px}
@@ -536,7 +540,7 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
     <!-- Files -->
     <div class="config-section">
       <div class="config-title">Files</div>
-      <div class="form-row">
+      <div class="form-row files-row">
         <div class="form-group">
           <label>AI Questions (.xlsx) <i class="tip-icon" data-tip-key="questions-file">ⓘ</i></label>
           <div class="drop-zone" id="np-dz-q">
@@ -910,6 +914,21 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
 </div>
 
 </main>
+
+<!-- Model reasoning viewer (opened from a "Reasoning:" line in the run log) -->
+<div class="modal-overlay hidden" id="reasoning-modal" onclick="if(event.target===this)closeReasoning()">
+  <div class="modal" style="max-width:900px;max-height:88vh">
+    <div class="modal-hdr">
+      <div class="modal-hdr-title" id="reasoning-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Model reasoning</div>
+      <button class="btn btn-sm" onclick="copyReasoning()">Copy</button>
+      <button class="btn btn-sm" onclick="closeReasoning()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="reasoning-meta" style="font-size:12px;color:var(--dim);margin-bottom:10px"></div>
+      <pre id="reasoning-text" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;margin:0"></pre>
+    </div>
+  </div>
+</div>
 
 <!-- User picker modal (blocking — no dismiss on outside click) -->
 <div class="modal-overlay hidden" id="user-modal">
@@ -1310,7 +1329,7 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
       <!-- Files -->
       <div class="modal-sec">
         <div class="modal-sec-title">Files</div>
-        <div class="form-row">
+        <div class="form-row files-row">
           <div class="form-group">
             <label>AI Questions (.xlsx) <i class="tip-icon" data-tip-key="questions-file">ⓘ</i></label>
             <div class="drop-zone" id="dz-q">
@@ -1406,13 +1425,13 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
             <select id="cfg-reasoning">
               <option value="">Model default</option>
             </select>
-            <div id="cfg-reasoning-note" class="exp-sub" style="margin-top:4px;line-height:1.5"></div>
           </div>
           <div class="form-group">
             <label>Max Workers <i class="tip-icon" data-tip-key="max-workers">ⓘ</i></label>
             <input id="cfg-workers" type="number" value="5" min="1" max="30">
           </div>
         </div>
+        <div id="cfg-reasoning-note" class="exp-sub" style="display:none;margin:-2px 0 12px;line-height:1.5"></div>
         <div class="form-group" style="margin-bottom:14px">
           <label>System Context <i class="tip-icon" data-tip-key="system-context">ⓘ</i></label>
           <textarea id="cfg-syscontext" rows="3"></textarea>
@@ -2294,9 +2313,25 @@ async function uploadPdfsToServer(fileObjects, projId, onProgress) {
   return failed;
 }
 
+// Run names are unique per project (AI and human runs together, case ignored).
+// Checked here so a clash is caught before any PDFs are uploaded; the server checks again.
+async function runNameTaken(name) {
+  try {
+    const r = await fetch(`${API}/projects/${currentProjId}/runs`);
+    if (!r.ok) return false;
+    const key = name.trim().toLowerCase();
+    return (await r.json()).some(run => (run.name || '').trim().toLowerCase() === key);
+  } catch(e) { return false; }
+}
+
 async function submitAIRun() {
   const name = document.getElementById('ar-name').value.trim() || `Run ${new Date().toLocaleString()}`;
   const btn = document.getElementById('ar-submit');
+  if (await runNameTaken(name)) {
+    alert(`A run named "${name}" already exists in this project. Pick another name.`);
+    document.getElementById('ar-name').focus();
+    return;
+  }
   btn.disabled = true;
 
   let pdfsToSubmit;
@@ -2473,8 +2508,41 @@ function appendRunLog(line) {
   const d=document.createElement('div');
   d.className='log-line'+(line.includes('ERROR')?' err':line.includes('WARNING')||line.includes('Rate limit')?' warn':line.includes('Done:')?' ok':'');
   d.textContent=line;
+  // "Reasoning: <file> — 45,344 chars saved" → click to read what the model thought
+  const m=line.match(/Reasoning: (.+) — [\d,]+ chars saved$/);
+  if(m){
+    const runId=currentRunId, file=m[1];
+    d.style.cursor='pointer'; d.style.textDecoration='underline'; d.title='Click to read the model\'s reasoning';
+    d.onclick=()=>openReasoning(runId,file);
+  }
   el.appendChild(d); el.scrollTop=el.scrollHeight;
 }
+async function openReasoning(runId,file){
+  const modal=document.getElementById('reasoning-modal');
+  document.getElementById('reasoning-title').textContent='Reasoning — '+file;
+  document.getElementById('reasoning-meta').textContent='Loading…';
+  document.getElementById('reasoning-text').textContent='';
+  modal.classList.remove('hidden');
+  try{
+    const r=await fetch(`${API}/runs/${runId}/reasoning/${encodeURIComponent(file)}`);
+    if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(e.detail||r.status);}
+    const row=await r.json();
+    let u={}; try{u=JSON.parse(row.usage_json||'{}');}catch(e){}
+    const rt=(u.completion_tokens_details||{}).reasoning_tokens;
+    document.getElementById('reasoning-meta').textContent=[
+      row.answered?'Answered':'No answer',
+      row.finish_reason&&`finish_reason=${row.finish_reason}`,
+      u.completion_tokens!=null&&`${u.completion_tokens.toLocaleString()} output tokens`,
+      rt&&`${rt.toLocaleString()} reasoning tokens`,
+      `${row.reasoning.length.toLocaleString()} chars`,
+    ].filter(Boolean).join(' · ');
+    document.getElementById('reasoning-text').textContent=row.reasoning;
+  }catch(e){
+    document.getElementById('reasoning-meta').textContent='Could not load reasoning: '+e.message;
+  }
+}
+function closeReasoning(){document.getElementById('reasoning-modal').classList.add('hidden');}
+function copyReasoning(){navigator.clipboard.writeText(document.getElementById('reasoning-text').textContent||'');}
 function setRunBadge(status){
   const b=document.getElementById('ard-badge');
   b.textContent=status; b.className='badge badge-'+status;
@@ -2720,6 +2788,7 @@ async function createHumanRun() {
   const btn = document.getElementById('nr-create-btn');
   err.textContent = '';
   if (!name) { err.textContent = 'Give the run a name.'; return; }
+  if (await runNameTaken(name)) { err.textContent = `A run named "${name}" already exists in this project. Pick another name.`; return; }
   const body = {name, pdf_filenames: [], ai_run_ref: nrAiRef, run_mode: nrMode};
   if (nrMode === 'verification') {
     const source = document.getElementById('nr-source').value;
@@ -3134,9 +3203,7 @@ function renderField(f) {
         <input class="gs-n-inp" type="text" placeholder="N" value="${esc(g.n||'')}" data-fi="${fi}" data-gi="${i}" data-gfield="n" oninput="groupSpecChanged(${fi})">
         <select class="gs-role-sel" data-fi="${fi}" data-gi="${i}" data-gfield="role" onchange="groupSpecChanged(${fi})">
           <option value="">— role —</option>
-          <option value="intervention" ${g.role==='intervention'?'selected':''}>Main Intervention</option>
-          <option value="control" ${g.role==='control'?'selected':''}>Main Control</option>
-          <option value="other" ${g.role==='other'?'selected':''}>Other</option>
+          ${groupRoleOptions(g.role)}
         </select>
         <button class="table-add-btn" onclick="removeGroup(${fi},${i})">✕</button>
       </div>`).join('')}
@@ -3528,23 +3595,44 @@ function getGroupSpecValue(fi) {
   });
   return JSON.stringify(Object.keys(byIdx).sort((a,b)=>+a-+b).map((k,idx)=>({id:idx,...byIdx[k]})));
 }
-const _ROLE_LABELS = {intervention:'Main IG', control:'Main CG', other:'Other'};
+// Group roles: [stored value, dropdown label, badge label]. Any number of groups may
+// share a role. Export codes live in GROUP_ROLE_CODES in app.py — keep them in step.
+const _GROUP_ROLES = [
+  ['Intervention', [
+    ['intervention',          'Main Intervention',     'Main IG'],
+    ['intervention_alt',      'Additional Intervention','Additional IG'],
+    ['intervention_partial',  'Partial Intervention',  'Partial IG'],
+    ['intervention_enhanced', 'Enhanced Intervention', 'Enhanced IG'],
+  ]],
+  ['Control', [
+    ['control_active', 'Control (Active)',      'Active CG'],
+    ['control_tau',    'Control (Usual Care)',  'Usual-care CG'],
+    ['control_none',   'Control (No Treatment)','No-treatment CG'],
+    ['control',        'Control (Unspecified)', 'CG'],
+  ]],
+  ['Non-experimental', [
+    ['subgroup',   'Subgroup',         'Subgroup'],
+    ['comparison', 'Comparison Group', 'Comparison'],
+    ['other',      'Other',            'Other'],
+  ]],
+];
+// Older stored values, shown under their current equivalent
+const _ROLE_ALIASES = {main_intervention:'intervention', main_control:'control'};
+const _ROLE_LABELS = Object.fromEntries(_GROUP_ROLES.flatMap(([,rs]) => rs.map(([v,,b]) => [v,b])));
+function groupRoleOptions(current) {
+  const cur = _ROLE_ALIASES[current] || current || '';
+  return _GROUP_ROLES.map(([family, rs]) => `<optgroup label="${family}">` +
+    rs.map(([v,label]) => `<option value="${v}" ${cur===v?'selected':''}>${esc(label)}</option>`).join('') +
+    '</optgroup>').join('');
+}
+function groupRoleBadge(role) {
+  if (!role) return '';
+  const r = _ROLE_ALIASES[role] || role;
+  const cls = r.startsWith('intervention') ? 'intervention' : r.startsWith('control') ? 'control' : 'other';
+  return `<span class="bg-role-badge ${cls}">${esc(_ROLE_LABELS[r] || role)}</span>`;
+}
 function groupSpecChanged(fi) {
   const val = getGroupSpecValue(fi);
-  let groups = []; try { groups = JSON.parse(val)||[]; } catch {}
-  const igCount = groups.filter(g=>g.role==='intervention').length;
-  const cgCount = groups.filter(g=>g.role==='control').length;
-  if(igCount > 1 || cgCount > 1) {
-    const dupeRole = igCount > 1 ? 'intervention' : 'control';
-    const label = dupeRole === 'intervention' ? 'Main Intervention' : 'Main Control';
-    alert(`Only one ${label} group can be designated. Please choose a different role.`);
-    const sels = [...document.querySelectorAll(`[data-fi="${fi}"][data-gfield="role"]`)].filter(s=>s.value===dupeRole);
-    if(sels.length > 1) sels[sels.length-1].value = '';
-    hfHumanAnswers[fi] = getGroupSpecValue(fi);
-    saveFieldDebounced(fi);
-    syncGroupLabels();
-    return;
-  }
   hfHumanAnswers[fi] = val;
   saveFieldDebounced(fi);
   syncGroupLabels();
@@ -3554,8 +3642,7 @@ function syncGroupLabels() {
   document.querySelectorAll('.bg-group-block').forEach((block, i) => {
     const g = groups[i]; if(!g) return;
     const header = block.querySelector('.bg-group-header'); if(!header) return;
-    const roleLabel = g.role ? (_ROLE_LABELS[g.role] || g.role) : '';
-    const roleBadge = roleLabel ? `<span class="bg-role-badge ${g.role}">${esc(roleLabel)}</span>` : '';
+    const roleBadge = groupRoleBadge(g.role);
     const nLabel = g.n ? ` <span style="color:var(--dim);font-weight:400;font-size:11px">(N=${esc(g.n)})</span>` : '';
     header.innerHTML = `${esc(g.name||'(unnamed group)')}${nLabel} ${roleBadge}`;
   });
@@ -3731,8 +3818,7 @@ function renderBGBlock(bgFields) {
   const groups = getGroups();
   if(!groups.length) return `<div class="field-block"><div class="infotext-block">ℹ Define groups using the Group Specifier question first.</div></div>`;
   return groups.map(g=>{
-    const roleLabel = g.role ? (_ROLE_LABELS[g.role] || g.role) : '';
-    const roleBadge = roleLabel ? `<span class="bg-role-badge ${g.role}">${esc(roleLabel)}</span>` : '';
+    const roleBadge = groupRoleBadge(g.role);
     const nLabel = g.n ? ` <span style="color:var(--dim);font-weight:400;font-size:11px">(N=${esc(g.n)})</span>` : '';
     const bodyHtml = bgFields.map(f=>renderBGField(f,g)).join('');
     return `<div class="bg-group-block">
@@ -4824,9 +4910,10 @@ async function refreshReasoningOptions() {
   if (!group || !sel) return;
   const provider = document.getElementById('cfg-provider')?.value;
   const model = (document.getElementById('cfg-model')?.value || '').trim();
-  if (provider !== 'openrouter' || !model) { group.style.display = 'none'; return; }
+  if (provider !== 'openrouter' || !model) { group.style.display = 'none'; note.style.display = 'none'; return; }
 
   group.style.display = '';
+  note.style.display = '';
   note.textContent = 'Checking what this model supports…';
   let info = {known: false};
   try {
@@ -4843,15 +4930,22 @@ async function refreshReasoningOptions() {
     return;
   }
 
-  const efforts = info.supported_efforts.length ? info.supported_efforts : ['low','medium','high'];
+  // Lowest to highest, whatever order OpenRouter lists them in; "none" has its own option.
+  const ORDER = ['minimal','low','medium','high','xhigh','max'];
+  const rank = e => { const i = ORDER.indexOf(e); return i < 0 ? ORDER.length : i; };
+  const efforts = (info.supported_efforts.length ? info.supported_efforts : ['low','medium','high'])
+    .filter(e => e !== 'none').sort((a, b) => rank(a) - rank(b));
   const opts = ['<option value="">Model default' +
                 (info.default_effort ? ` (${esc(info.default_effort)})` : '') + '</option>'];
-  if (!info.mandatory) opts.push('<option value="none">None — no reasoning</option>');
+  if (!info.mandatory || info.supported_efforts.includes('none')) opts.push('<option value="none">None — no reasoning</option>');
   efforts.forEach(e => opts.push(`<option value="${esc(e)}">${esc(e)}</option>`));
   sel.innerHTML = opts.join('');
   sel.value = [...sel.options].some(o => o.value === current) ? current : '';
 
   const bits = [];
+  if (info.supported_efforts.length) {
+    bits.push(`This model offers ${efforts.map(e => '<strong>' + esc(e) + '</strong>').join(' / ')}${info.mandatory ? '' : ' or none'}.`);
+  }
   if (info.default_effort === 'max') {
     bits.push('This model defaults to <strong>max</strong> — reasoning can use the whole output budget and leave nothing to answer with.');
   }
