@@ -443,6 +443,34 @@ def _usage_summary(data):
     return " ".join(parts)
 
 
+_CTRL_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
+
+
+def _text_readability(text):
+    """(readable, why_not, partly_garbled) for a PDF's extracted text.
+
+    PDFs whose fonts carry no character map (common in scanned or ProQuest
+    dissertations) extract as control characters. Sent to the model, that is
+    nothing to read: it guesses, or loops until the output budget is gone —
+    and control characters cost a token each. Letters are counted with
+    str.isalpha so non-Latin scripts count as readable.
+    """
+    text = text or ""
+    n = len(text)
+    if not n:
+        return False, "no text", ""
+    ctrl = len(_CTRL_RE.findall(text))
+    letters = sum(1 for ch in text if ch.isalpha())
+    ctrl_share = ctrl / n
+    if letters < 1500:
+        return False, f"only {letters:,} letters in {n:,} characters", ""
+    if ctrl_share >= 0.25:
+        return False, f"{ctrl_share:.0%} of it is unprintable characters", ""
+    if ctrl_share >= 0.03:
+        return True, "", f"{ctrl_share:.0%} of its text is unprintable characters, so parts of it may be unreadable"
+    return True, "", ""
+
+
 def _reasoning_text(data):
     """The model's reasoning text from a chat completion, or "".
 
@@ -533,6 +561,16 @@ def process_batch(batch_id, pdf_batch, questions, question_context, question_nam
                     ctx.completed += 1
                     ctx.progress(ctx.completed, ctx.total)
                 continue
+            readable, why, partly = _text_readability(pdf["text"])
+            if not readable:
+                ctx.log(f"  Skipped (no readable text — {why}; the PDF needs OCR or a better copy): {filename}")
+                with ctx.lock:
+                    ctx.failed.append(f"{filename} (no readable text)")
+                    ctx.completed += 1
+                    ctx.progress(ctx.completed, ctx.total)
+                continue
+            if partly:
+                ctx.log(f"  WARNING {filename}: {partly} — check its answers against the PDF")
 
             resp = call_api(api_key, pdf["text"], questions, question_context,
                             model, temperature, top_p, system_context, provider,
