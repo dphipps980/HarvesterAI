@@ -34,6 +34,7 @@ from database import (
     run_create, run_get, run_list, run_delete, run_finish, run_update_ai_ref, run_append_log,
     run_update_settings, human_answers_for_run,
     run_reasoning_list, run_reasoning_get, run_name_taken,
+    bib_manual_list, bib_manual_add, bib_manual_remove, bib_without_manual_duplicates,
     ai_results_for_pdf, ai_results_for_pdf_by_bib, ai_results_for_export,
     human_result_save, human_results_for_pdf, human_results_progress,
     human_paper_statuses, human_paper_statuses_by_coder, get_paper_status, human_results_for_export,
@@ -509,7 +510,9 @@ def upload_ris(proj_id: str, body: FileUpload):
         content = data.decode("utf-8", errors="replace")
         ris_entries = parse_ris(content)
         bib_rows = ris_to_bib_entries(proj_id, ris_entries)
-        bib_clear(proj_id)
+        bib_clear(proj_id)   # keeps papers added by hand
+        # A paper added by hand that is now in the RIS too stays as the manual entry
+        bib_rows, skipped = bib_without_manual_duplicates(proj_id, bib_rows)
         if bib_rows:
             bib_upsert_batch(proj_id, bib_rows)
     except Exception as e:
@@ -519,7 +522,8 @@ def upload_ris(proj_id: str, body: FileUpload):
         "ris_raw": content,
         "ris_filename": body.filename,
     })
-    return {"entries": len(ris_entries), "filename": body.filename}
+    return {"entries": len(ris_entries), "filename": body.filename,
+            "kept_manual": len(bib_manual_list(proj_id)), "skipped_as_manual": len(skipped)}
 
 @app.post("/api/projects/{proj_id}/extra_context")
 def upload_extra_context(proj_id: str, body: FileUpload):
@@ -610,6 +614,107 @@ def clear_project_pdfs(proj_id: str):
         import shutil
         shutil.rmtree(proj_pdf_dir)
     return {"cleared": True}
+
+# ── Papers added by hand ─────────────────────────────────────────────────────
+
+class ManualPdf(BaseModel):
+    filename: str
+    data_b64: str
+
+class ManualPaper(BaseModel):
+    title: str = ""
+    authors: str = ""
+    year: str = ""
+    journal: str = ""
+    doi: str = ""
+    abstract: str = ""
+    note: str = ""
+    added_by: str = ""          # name-selector mode; login mode uses the signed-in user
+    pdf: Optional[ManualPdf] = None
+
+
+def _manual_key(proj_id: str, body: ManualPaper) -> str:
+    """The paper's key: its PDF's filename, so the PDF button and AI results
+    from a local run line up with it; otherwise a readable made-up name."""
+    if body.pdf:
+        name = os.path.basename(body.pdf.filename or "").strip()
+        if not name.lower().endswith(".pdf"):
+            raise HTTPException(400, "The attached file must be a PDF")
+        return name
+    first = _re.split(r"[;,]", body.authors or "")[0].strip() or "Unknown"
+    title = _re.sub(r"\s+", " ", body.title or "").strip()[:60]
+    stem = _re.sub(r'[\\/:*?"<>|]+', "", f"Manual - {first} - {body.year or 'n.d.'} - {title}").strip(" -.")
+    taken = {b["pdf_filename"] for b in bib_list(proj_id)}
+    key, n = f"{stem}.pdf", 2
+    while key in taken:
+        key, n = f"{stem} ({n}).pdf", n + 1
+    return key
+
+
+@app.get("/api/projects/{proj_id}/manual_papers")
+def list_manual_papers(proj_id: str):
+    if not project_get(proj_id): raise HTTPException(404)
+    papers = bib_manual_list(proj_id)
+    for p in papers:
+        try:
+            p["has_pdf"] = (PDF_DIR / proj_id / os.path.basename(p["pdf_filename"])).is_file()
+        except OSError:
+            p["has_pdf"] = False
+    return papers
+
+
+@app.post("/api/projects/{proj_id}/manual_papers", status_code=201)
+def add_manual_paper(proj_id: str, body: ManualPaper, request: Request):
+    if not project_get(proj_id): raise HTTPException(404)
+    if not (body.title.strip() or body.authors.strip()):
+        raise HTTPException(400, "Give at least a title or the authors")
+    if not body.note.strip():
+        raise HTTPException(400, "Say why the paper is being added")
+    if body.pdf and PDF_LOCATION != "server":
+        raise HTTPException(400, "PDF server storage is not enabled, so the PDF cannot be stored")
+    key = _manual_key(proj_id, body)
+
+    data = None
+    if body.pdf:
+        try:
+            data = base64.b64decode(body.pdf.data_b64)
+        except Exception:
+            raise HTTPException(400, "Could not read the attached PDF")
+        if not data.startswith(b"%PDF"):
+            raise HTTPException(400, "The attached file is not a PDF")
+        if (PDF_DIR / proj_id / key).exists():
+            raise HTTPException(409, f'A PDF named "{key}" is already stored for this review — rename the file')
+
+    who = getattr(request.state, "current_user", "") or body.added_by.strip()
+    fields = {k: getattr(body, k).strip() for k in ("title", "authors", "year", "journal", "doi", "abstract")}
+    try:
+        bib_manual_add(proj_id, key, fields, body.note.strip(), who)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    if data is not None:
+        try:
+            (PDF_DIR / proj_id).mkdir(parents=True, exist_ok=True)
+            (PDF_DIR / proj_id / key).write_bytes(data)
+        except OSError as e:
+            bib_manual_remove(proj_id, key)   # nothing coded yet, so this cannot refuse
+            raise HTTPException(500, f"The paper was not added: its PDF could not be saved ({e.strerror or e})")
+    return {"pdf_filename": key, "has_pdf": data is not None}
+
+
+@app.delete("/api/projects/{proj_id}/manual_papers/{key:path}")
+def remove_manual_paper(proj_id: str, key: str):
+    if not project_get(proj_id): raise HTTPException(404)
+    try:
+        removed = bib_manual_remove(proj_id, key)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    if not removed:
+        raise HTTPException(404, "No paper added by hand with that name")
+    pdf = PDF_DIR / proj_id / os.path.basename(key)
+    if pdf.is_file():
+        pdf.unlink()
+    return {"removed": key}
+
 
 def _resolve_pdf_by_bib(proj_id: str, safe_name: str):
     """Files renamed by Zotfile are stored under a different name than the one the
@@ -902,10 +1007,10 @@ def create_human_run(proj_id: str, body: HumanRunCreate):
     # Re-parse stored RIS if bibliography is empty (handles projects uploaded
     # before the no-attachment fix, or where RIS had no file path tags)
     existing_bib = bib_list(proj_id)
-    if not existing_bib and proj.get("ris_raw"):
+    if not [b for b in existing_bib if not b.get("manual")] and proj.get("ris_raw"):
         try:
             ris_entries = parse_ris(proj["ris_raw"])
-            bib_rows = ris_to_bib_entries(proj_id, ris_entries)
+            bib_rows, _ = bib_without_manual_duplicates(proj_id, ris_to_bib_entries(proj_id, ris_entries))
             if bib_rows:
                 bib_upsert_batch(proj_id, bib_rows)
                 existing_bib = bib_list(proj_id)
@@ -1699,8 +1804,8 @@ def export_project(proj_id: str,
     allowed = _papers_passing(hr_rows, statuses, filter_field, filter_question,
                               filter_values) if filters_on else None
 
-    AI_BIB  = ["title","authors","journal","year","doi","abstract"]
-    HUM_BIB = ["title","authors","journal","year","doi"]
+    AI_BIB  = ["title","authors","journal","year","doi","abstract","manual_note"]
+    HUM_BIB = ["title","authors","journal","year","doi","manual_note"]
 
     output = io.BytesIO()
     sheets_written = 0

@@ -261,6 +261,12 @@ def init_db():
         ("entry_label", "TEXT DEFAULT ''"),
         ("entry_order", "INTEGER DEFAULT 0"),
         ("is_container", "INTEGER DEFAULT 0"),
+        # Papers added by hand in Manage Review rather than from the RIS file.
+        # RIS uploads leave them in place.
+        ("manual",      "INTEGER DEFAULT 0"),
+        ("manual_note", "TEXT DEFAULT ''"),
+        ("manual_by",   "TEXT DEFAULT ''"),
+        ("manual_at",   "TEXT DEFAULT ''"),
     ):
         _run_migration(
             f"ALTER TABLE bibliography ADD COLUMN {_col} {_decl}",
@@ -591,7 +597,7 @@ def ai_results_for_export(project_id, run_id=None):
     with get_db() as conn:
         rows = conn.execute(f"""
             SELECT a.run_id, a.pdf_filename, a.question_num, a.question_text, a.qname, a.answer,
-                   b.title, b.authors, b.journal, b.year, b.doi, b.abstract
+                   b.title, b.authors, b.journal, b.year, b.doi, b.abstract, b.manual_note
             FROM ai_results a
             LEFT JOIN bibliography b ON b.project_id=a.project_id AND b.pdf_filename=a.pdf_filename
             WHERE {cond} ORDER BY a.pdf_filename, a.question_num
@@ -756,7 +762,7 @@ def human_results_for_export(project_id, run_id=None):
         rows = conn.execute(f"""
             SELECT h.run_id, h.pdf_filename, h.field_index, h.qname, h.question_text, h.answer,
                    h.coder, h.updated_at, b.entry_label,
-                   b.title, b.authors, b.journal, b.year, b.doi, b.abstract
+                   b.title, b.authors, b.journal, b.year, b.doi, b.abstract, b.manual_note
             FROM human_results h
             LEFT JOIN bibliography b ON b.project_id=h.project_id AND b.pdf_filename=h.pdf_filename
             WHERE {cond} ORDER BY h.pdf_filename, h.field_index
@@ -767,9 +773,82 @@ def human_results_for_export(project_id, run_id=None):
 # ── Bibliography ──────────────────────────────────────────────────────────────
 
 def bib_clear(project_id):
+    """Remove the RIS-derived bibliography. Papers added by hand — and the
+    sub-entries of any that were split — are kept."""
     with get_db() as conn:
-        conn.execute("DELETE FROM bibliography WHERE project_id=?", (project_id,))
+        conn.execute("""
+            DELETE FROM bibliography WHERE project_id=? AND COALESCE(manual,0)=0
+              AND COALESCE(parent_pdf,'') NOT IN (
+                  SELECT pdf_filename FROM bibliography WHERE project_id=? AND manual=1)
+        """, (project_id, project_id))
         conn.commit()
+
+
+def _norm_title(t):
+    import re
+    return re.sub(r"[^a-z0-9]", "", (t or "").lower())
+
+
+def bib_without_manual_duplicates(project_id, entries):
+    """Drop RIS entries that are already in the project as a manual paper (same
+    key, DOI or title), so a RIS upload never replaces or duplicates one."""
+    manual = bib_manual_list(project_id)
+    keys = {m["pdf_filename"] for m in manual}
+    dois = {(m["doi"] or "").strip().lower() for m in manual if (m["doi"] or "").strip()}
+    titles = {_norm_title(m["title"]) for m in manual if _norm_title(m["title"])}
+    kept, skipped = [], []
+    for e in entries:
+        doi = (e.get("doi") or "").strip().lower()
+        if e["pdf_filename"] in keys or (doi and doi in dois) or \
+           (_norm_title(e.get("title")) and _norm_title(e.get("title")) in titles):
+            skipped.append(e)
+        else:
+            kept.append(e)
+    return kept, skipped
+
+
+def bib_manual_list(project_id):
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM bibliography WHERE project_id=? AND manual=1 ORDER BY manual_at DESC",
+            (project_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def bib_manual_add(project_id, key, fields, note, added_by):
+    """Add a paper by hand. Raises ValueError if the key is already in use."""
+    with get_db() as conn:
+        if conn.execute("SELECT 1 FROM bibliography WHERE project_id=? AND pdf_filename=?",
+                        (project_id, key)).fetchone():
+            raise ValueError("A paper with that PDF filename is already in this review")
+        conn.execute(
+            "INSERT INTO bibliography (project_id, pdf_filename, title, authors, journal, year, doi, "
+            "abstract, manual, manual_note, manual_by, manual_at) VALUES (?,?,?,?,?,?,?,?,1,?,?,?)",
+            (project_id, key, fields.get("title", ""), fields.get("authors", ""),
+             fields.get("journal", ""), fields.get("year", ""), fields.get("doi", ""),
+             fields.get("abstract", ""), note or "", added_by or "", datetime.utcnow().isoformat())
+        )
+        conn.commit()
+
+
+def bib_manual_remove(project_id, key):
+    """Remove a hand-added paper. Raises ValueError if it, or a study split
+    from it, has coding; returns False if it is not a manual paper."""
+    with get_db() as conn:
+        row = conn.execute("SELECT manual FROM bibliography WHERE project_id=? AND pdf_filename=?",
+                           (project_id, key)).fetchone()
+        if not row or not row["manual"]:
+            return False
+        subs = [r["pdf_filename"] for r in conn.execute(
+            "SELECT pdf_filename FROM bibliography WHERE project_id=? AND parent_pdf=?", (project_id, key))]
+        for k in [key] + subs:
+            if _entry_answer_count(conn, project_id, k):
+                raise ValueError("This paper has coding in an extraction run — clear it before removing the paper")
+        conn.execute("DELETE FROM bibliography WHERE project_id=? AND (pdf_filename=? OR parent_pdf=?)",
+                     (project_id, key, key))
+        conn.commit()
+        return True
 
 def bib_upsert_batch(project_id, entries: list):
     with get_db() as conn:

@@ -833,6 +833,17 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
         </div>
 
         <div class="proj-admin-only" style="background:var(--s2);border:1px solid var(--border);border-radius:10px;padding:18px 20px">
+          <div style="display:flex;align-items:center;margin-bottom:6px">
+            <div style="flex:1;font-size:12px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.05em">Papers added manually</div>
+            <button class="btn btn-ghost btn-sm" onclick="showAddPaper()">＋ Add paper</button>
+          </div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:12px;line-height:1.5">Papers that are not in the RIS file. They appear in every extraction run and stay when a new RIS file is uploaded.</div>
+          <div id="manual-paper-list" style="display:flex;flex-direction:column;gap:6px">
+            <div style="font-size:13px;color:var(--dim)">None</div>
+          </div>
+        </div>
+
+        <div class="proj-admin-only" style="background:var(--s2);border:1px solid var(--border);border-radius:10px;padding:18px 20px">
           <div style="font-size:12px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;margin-bottom:14px">Runs</div>
           <div id="manage-run-list" style="display:flex;flex-direction:column;gap:6px">
             <div style="font-size:13px;color:var(--dim)">No runs</div>
@@ -881,7 +892,7 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
             <option value="incomplete">Incomplete</option>
             <option value="__none__">No decision</option>
           </select>
-          <input id="hf-search" class="hf-search" type="search" placeholder="Search…" oninput="filterHumanPapers()">
+          <input id="hf-search" class="hf-search" type="search" placeholder="Search author, year, title…" oninput="filterHumanPapers()">
         </div>
         <div class="hf-filter-row" id="hf-verify-row" style="display:none">
           <label class="exp-check" style="font-size:11px" title="Papers you decided in the run being verified">
@@ -914,6 +925,37 @@ body:not(.global-admin).proj-none   .proj-owner-only { display: none !important;
 </div>
 
 </main>
+
+<!-- Add a paper by hand (Manage Review) -->
+<div class="modal-overlay hidden" id="add-paper-modal" onclick="if(event.target===this)closeAddPaper()">
+  <div class="modal" style="max-width:520px">
+    <div class="modal-hdr">
+      <div class="modal-hdr-title">＋ Add a paper</div>
+      <button class="btn btn-ghost btn-sm" onclick="closeAddPaper()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-row">
+        <div class="form-group" style="flex:3"><label>Authors</label><input id="ap-authors" type="text" placeholder="Smith, J.; Jones, A."></div>
+        <div class="form-group" style="flex:1"><label>Year</label><input id="ap-year" type="text" placeholder="2018" maxlength="10"></div>
+      </div>
+      <div class="form-group" style="margin-bottom:10px"><label>Title</label><input id="ap-title" type="text"></div>
+      <div class="form-row">
+        <div class="form-group" style="flex:2"><label>Journal — optional</label><input id="ap-journal" type="text"></div>
+        <div class="form-group" style="flex:2"><label>DOI — optional</label><input id="ap-doi" type="text" placeholder="10.1000/xyz123"></div>
+      </div>
+      <div class="form-group" style="margin-bottom:10px">
+        <label>Why is it being added?</label>
+        <textarea id="ap-note" rows="3" placeholder="e.g. Found through the reference list of Jones (2020); not in the database search"></textarea>
+      </div>
+      <div class="form-group" id="ap-pdf-group" style="margin-bottom:10px">
+        <label>PDF — optional</label>
+        <input id="ap-pdf" type="file" accept=".pdf,application/pdf">
+      </div>
+      <div id="ap-error" style="color:var(--red);font-size:12px;min-height:16px;margin-bottom:6px"></div>
+      <button class="btn btn-primary" id="ap-submit" style="width:100%" onclick="submitAddPaper()">Add paper</button>
+    </div>
+  </div>
+</div>
 
 <!-- Model reasoning viewer (opened from a "Reasoning:" line in the run log) -->
 <div class="modal-overlay hidden" id="reasoning-modal" onclick="if(event.target===this)closeReasoning()">
@@ -1661,6 +1703,7 @@ async function clearProjectPdfs() {
 
 async function loadManageRuns() {
   if (!currentProjId) return;
+  loadManualPapers();
   const r = await fetch(`${API}/projects/${currentProjId}/runs`);
   const runs = await r.json();
   renderManageRunList(runs);
@@ -1681,6 +1724,80 @@ function renderManageRunList(runs) {
       <span class="badge badge-${r.status}">${r.status}</span>
       <button class="btn btn-ghost btn-sm" style="color:var(--red);flex-shrink:0" onclick="deleteRunFromManage('${r.id}',event)" title="Delete run">🗑</button>
     </div>`).join('');
+}
+
+// ── Papers added by hand ──
+let manualPapers = [];
+async function loadManualPapers() {
+  const el = document.getElementById('manual-paper-list');
+  if (!el || !currentProjId) return;
+  const r = await fetch(`${API}/projects/${currentProjId}/manual_papers`);
+  if (!r.ok) { el.innerHTML = ''; return; }
+  manualPapers = await r.json();
+  if (!manualPapers.length) { el.innerHTML = '<div style="font-size:13px;color:var(--dim)">None</div>'; return; }
+  el.innerHTML = manualPapers.map((p, i) => {
+    const first = (p.authors || '').split(/[;,]/)[0].trim();
+    const who = [p.manual_by && `added by ${esc(p.manual_by)}`, p.manual_at && relTime(p.manual_at)].filter(Boolean).join(' · ');
+    const pdf = p.has_pdf
+      ? `<a href="#" onclick="openManualPdf(${i});return false" style="font-size:11px">📄 PDF</a>`
+      : '<span style="font-size:11px;color:var(--dim)">no PDF</span>';
+    return `<div style="display:flex;gap:8px;padding:8px 10px;background:var(--s1);border:1px solid var(--border);border-radius:7px">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:13px;font-weight:500">${esc(first || 'Unknown')}${p.year ? ' (' + esc(p.year) + ')' : ''} — ${esc(p.title || '(no title)')}</div>
+        <div style="font-size:12px;margin-top:3px;line-height:1.5"><span style="color:var(--dim)">Why:</span> ${esc(p.manual_note || '')}</div>
+        <div style="font-size:11px;color:var(--dim);margin-top:3px">${who}${who ? ' · ' : ''}${pdf}</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" style="color:var(--red);flex-shrink:0;align-self:flex-start" title="Remove paper"
+        onclick="removeManualPaper(${i})">🗑</button>
+    </div>`;
+  }).join('');
+}
+function openManualPdf(i) {
+  const p = manualPapers[i]; if (!p) return;
+  window.open(`/pdfs/${encodeURIComponent(currentProjId)}/${encodeURIComponent(p.pdf_filename)}`, '_blank');
+}
+
+function showAddPaper() {
+  ['ap-authors','ap-year','ap-title','ap-journal','ap-doi','ap-note','ap-pdf'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('ap-error').textContent = '';
+  document.getElementById('ap-pdf-group').style.display = PDF_LOCATION === 'server' ? '' : 'none';
+  const btn = document.getElementById('ap-submit'); btn.disabled = false; btn.textContent = 'Add paper';
+  document.getElementById('add-paper-modal').classList.remove('hidden');
+  document.getElementById('ap-authors').focus();
+}
+function closeAddPaper() { document.getElementById('add-paper-modal').classList.add('hidden'); }
+
+async function submitAddPaper() {
+  const v = id => document.getElementById(id).value.trim();
+  const err = document.getElementById('ap-error');
+  const btn = document.getElementById('ap-submit');
+  err.textContent = '';
+  if (!v('ap-title') && !v('ap-authors')) { err.textContent = 'Give at least a title or the authors.'; return; }
+  if (!v('ap-note')) { err.textContent = 'Say why the paper is being added.'; return; }
+  const body = {authors: v('ap-authors'), year: v('ap-year'), title: v('ap-title'),
+                journal: v('ap-journal'), doi: v('ap-doi'), note: v('ap-note'),
+                added_by: (typeof currentUser !== 'undefined' && currentUser) || ''};
+  const file = document.getElementById('ap-pdf').files?.[0];
+  btn.disabled = true; btn.textContent = file ? 'Uploading PDF…' : 'Adding…';
+  try {
+    if (file) body.pdf = {filename: file.name, data_b64: bytesToBase64(new Uint8Array(await file.arrayBuffer()))};
+    const r = await fetch(`${API}/projects/${currentProjId}/manual_papers`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.detail || r.status); }
+    closeAddPaper();
+    await loadManualPapers();
+  } catch(e) {
+    err.textContent = 'Not added: ' + e.message;
+    btn.disabled = false; btn.textContent = 'Add paper';
+  }
+}
+
+async function removeManualPaper(i) {
+  const p = manualPapers[i]; if (!p) return;
+  if (!confirm(`Remove "${p.title || p.pdf_filename}" from the review? Its stored PDF is deleted too.`)) return;
+  const r = await fetch(`${API}/projects/${currentProjId}/manual_papers/${encodeURIComponent(p.pdf_filename)}`, {method: 'DELETE'});
+  if (!r.ok) { const e = await r.json().catch(() => ({})); alert('Not removed: ' + (e.detail || r.status)); return; }
+  loadManualPapers();
 }
 
 async function deleteRunFromManage(runId, event) {
@@ -2850,13 +2967,13 @@ async function loadHumanPapers() {
 }
 
 function filterHumanPapers() {
-  const q = (document.getElementById('hf-search')?.value || '').toLowerCase().trim();
+  // Every word must match somewhere, so "Smith 2018" finds Smith's 2018 paper
+  const words = (document.getElementById('hf-search')?.value || '').toLowerCase().split(/\s+/).filter(Boolean);
   const statusFilter = document.getElementById('hf-status-filter')?.value || '';
   const filtered = hfPapers.filter(p => {
-    const matchesSearch = !q ||
-      (p.title||'').toLowerCase().includes(q) ||
-      (p.authors||'').toLowerCase().includes(q) ||
-      p.pdf_filename.toLowerCase().includes(q);
+    const hay = [p.title, p.authors, p.year, p.journal, p.doi, p.entry_label, p.pdf_filename]
+      .map(v => String(v || '').toLowerCase()).join(' \u0001 ');
+    const matchesSearch = !words.length || words.every(w => hay.includes(w));
     const status = p.paper_status || '';
     const matchesStatus = !statusFilter ||
       (statusFilter === '__none__' ? !status : status === statusFilter);
